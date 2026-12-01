@@ -9,7 +9,7 @@ use russh_sftp::{
     protocol::{FileAttributes, OpenFlags, Packet, StatusCode},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{Read, Write},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -86,6 +86,29 @@ pub(crate) async fn unchanged(
         _ => Err("Destination changed after confirmation; refresh and retry".into()),
     }
 }
+// The path has already been checked at OPEN. Some valid SFTP servers omit
+// handle attributes or deny FSTAT even though OPEN/READ are permitted.
+pub(crate) async fn validate_download_handle(
+    s: &Connection, handle: &[u8], expected: u64,
+) -> Result<(), String> {
+    match s.raw.fstat(handle.to_vec()).await {
+        Ok(reply) => {
+            let attrs = reply.attrs;
+            let known_kind = attrs.permissions.is_some_and(|mode| mode & 0o170000 != 0);
+            if (known_kind && !attrs.file_type().is_file())
+                || attrs.size.is_some_and(|size| size != expected)
+            {
+                return Err("Remote source type or size changed".into());
+            }
+            Ok(())
+        }
+        Err(SftpError::Status(status)) if matches!(
+            status.status_code, StatusCode::PermissionDenied | StatusCode::OpUnsupported
+        ) => Ok(()),
+        Err(_) => Err("Remote handle metadata failed".into()),
+    }
+}
+
 pub(crate) fn attributes_match(a: &FileAttributes, b: &FileAttributes) -> bool {
     same(a, b)
 }
@@ -175,11 +198,46 @@ pub(crate) struct RemoteEntry {
     pub relative: String,
     pub attrs: FileAttributes,
 }
+// Only downloads may follow symlinks; mutating operations use their own checks.
+async fn download_realpath(s: &Connection, path: &str) -> Result<Option<String>, String> {
+    let files = match s.raw.realpath(path).await {
+        Ok(reply) => reply.files,
+        Err(SftpError::Status(v)) if v.status_code == StatusCode::NoSuchFile => return Ok(None),
+        Err(_) => return Err(format!("Could not resolve remote download link: {path}")),
+    };
+    let [target] = files.as_slice() else {
+        return Err(format!("Invalid resolved remote download path: {path}"));
+    };
+    let canonical = crate::sftp::normalize(&target.filename)?;
+    if canonical != target.filename {
+        return Err(format!("Non-canonical resolved remote download path: {path}"));
+    }
+    Ok(Some(canonical))
+}
+
+async fn download_lstat(s: &Connection, path: &str) -> Result<Option<FileAttributes>, String> {
+    match s.raw.lstat(path).await {
+        Ok(reply) => Ok(Some(reply.attrs)),
+        Err(SftpError::Status(v)) if v.status_code == StatusCode::NoSuchFile => Ok(None),
+        Err(_) => Err(format!("Remote download metadata failed: {path}")),
+    }
+}
+
 /// Metadata only. Bounded inventory is reused by internal downloads and virtual-file descriptors.
+#[cfg(test)]
 pub(crate) async fn remote_inventory(
     s: &Connection,
     sources: &[String],
     stop: &AtomicBool,
+) -> Result<Vec<RemoteEntry>, String> {
+    remote_inventory_with_links(s, sources, stop, false).await
+}
+
+pub(crate) async fn remote_inventory_with_links(
+    s: &Connection,
+    sources: &[String],
+    stop: &AtomicBool,
+    follow_directory_symlinks: bool,
 ) -> Result<Vec<RemoteEntry>, String> {
     if sources.is_empty() || sources.len() > 10000 {
         return Err("Select 1 to 10,000 sources".into());
@@ -198,12 +256,23 @@ pub(crate) async fn remote_inventory(
             .ok_or("Remote roots cannot be downloaded")?
             .to_owned();
         let parent = path.rsplit_once('/').unwrap().0;
-        parents.check(&s.raw, if parent.is_empty() { "/" } else { parent }).await?;
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let path = match parents.check(&s.raw, parent).await {
+            Ok(_) => path,
+            Err(original) => {
+                // Allow a download from inside an already browsed directory link.
+                let canonical = download_realpath(s, parent).await?.ok_or_else(|| original.clone())?;
+                if canonical == parent { return Err(original); }
+                parents.check(&s.raw, &canonical).await?;
+                format!("{}/{name}", canonical.trim_end_matches('/'))
+            }
+        };
         pending.push((path, name, 0, None));
     }
     let mut entries = Vec::new();
     let mut names = HashSet::new();
-    while let Some((path, relative, depth, listed)) = pending.pop() {
+    let mut directory_paths: HashMap<String, String> = HashMap::new();
+    while let Some((mut path, relative, depth, listed)) = pending.pop() {
         check(stop)?;
         if depth > 64 || entries.len() >= 10000 {
             return Err("Download exceeds 10,000 entries or depth 64".into());
@@ -212,17 +281,56 @@ pub(crate) async fn remote_inventory(
             relative.rsplit('/').next().unwrap(),
             crate::file_ops::Side::Local,
         )?;
-        if !names.insert(relative.to_uppercase()) {
-            return Err("Duplicate or case-ambiguous source names".into());
-        }
         // Each descendant comes from a directory already visited in this scan.
         // Reuse READDIR metadata rather than rewalking every ancestor per file.
         // Source streams still validate the leaf when opening for actual reads.
-        let attrs = match listed {
+        let mut attrs: FileAttributes = match listed {
             Some(attrs) => attrs,
-            None => lookup(s, &path).await?.ok_or("Remote source disappeared")?,
+            None => download_lstat(s, &path).await?.ok_or("Remote source disappeared")?,
         };
+        if attrs.is_symlink() {
+            let Some(target) = download_realpath(s, &path).await? else {
+                if depth == 0 { return Err(format!("Remote download link target does not exist: {path}")); }
+                continue;
+            };
+            if target == path { return Err(format!("Remote download link did not resolve: {path}")); }
+            let parent = target.rsplit_once('/').map_or("/", |(parent, _)| {
+                if parent.is_empty() { "/" } else { parent }
+            });
+            parents.check(&s.raw, parent).await?;
+            let Some(resolved) = download_lstat(s, &target).await? else {
+                if depth == 0 { return Err(format!("Remote download link target does not exist: {path}")); }
+                continue;
+            };
+            if resolved.is_dir() {
+                if !follow_directory_symlinks {
+                    // WinSCP does not recurse through directory links by default.
+                    continue;
+                }
+                let mut ancestor = relative.as_str();
+                let mut cyclic = false;
+                while let Some((parent, _)) = ancestor.rsplit_once('/') {
+                    if directory_paths.get(parent) == Some(&target) {
+                        cyclic = true;
+                        break;
+                    }
+                    ancestor = parent;
+                }
+                if cyclic { continue; }
+            }
+            attrs = resolved;
+            path = target;
+        }
+        if attrs.is_symlink() || (!attrs.is_dir() && !attrs.file_type().is_file()) {
+            return Err(format!("Unsupported remote download entry: {path}"));
+        }
+        if !names.insert(relative.to_uppercase()) {
+            return Err("Duplicate or case-ambiguous source names".into());
+        }
         if attrs.is_dir() {
+            if follow_directory_symlinks {
+                directory_paths.insert(relative.clone(), path.clone());
+            }
             let handle = s
                 .raw
                 .opendir(path.clone())
@@ -250,13 +358,11 @@ pub(crate) async fn remote_inventory(
                                     format!("{path}/{name}"),
                                     format!("{relative}/{name}"),
                                     depth + 1,
-                                    if entry.attrs.is_symlink() {
-                                        return Err("Unsafe or unsupported destination type".into());
-                                    } else if entry.attrs.is_dir()
-                                        || (entry.attrs.file_type().is_file() && entry.attrs.size.is_some() && entry.attrs.mtime.is_some()) {
+                                    if entry.attrs.is_symlink() || entry.attrs.is_dir()
+                                        || (entry.attrs.file_type().is_file() && entry.attrs.size.is_some()) {
                                         Some(entry.attrs)
                                     } else {
-                                        // Some servers omit type/size/time in READDIR.
+                                        // Some servers omit type or size in READDIR.
                                         None
                                     },
                                 ));
@@ -276,8 +382,8 @@ pub(crate) async fn remote_inventory(
                 .map_err(|_| "Remote directory close failed");
             listing?;
             close?;
-        } else if attrs.size.is_none() || attrs.mtime.is_none() {
-            return Err("Source size/timestamp unavailable".into());
+        } else if attrs.size.is_none() {
+            return Err("Source size unavailable".into());
         }
         entries.push(RemoteEntry {
             path,
@@ -285,6 +391,7 @@ pub(crate) async fn remote_inventory(
             attrs,
         });
     }
+    if entries.is_empty() { return Err("No downloadable entries; directory links are skipped unless enabled".into()); }
     Ok(entries)
 }
 #[derive(serde::Deserialize)]
@@ -294,6 +401,8 @@ pub struct DownloadRequest {
     pub session_id: String,
     pub sources: Vec<String>,
     pub local: String,
+    #[serde(default)]
+    pub follow_directory_symlinks: bool,
 }
 #[derive(PartialEq, Debug)]
 struct LocalStamp {
@@ -392,14 +501,13 @@ pub fn download(
     let execution = s.run(stop, async {
         let outcome = async {
             if let Some(p)=&progress {p.phase("scanning");}
-            let entries = remote_inventory(&s, &request.sources, stop).await?;
+            let entries = remote_inventory_with_links(&s, &request.sources, stop, request.follow_directory_symlinks).await?;
             let count=entries.len();
             let total=crate::operation_progress::checked_byte_total(entries.iter().filter(|e|!e.attrs.is_dir()).map(|e|e.attrs.size))?;
             if let Some(p)=&progress {p.plan("bytes",total);}
             for (index,entry) in entries.into_iter().enumerate() {
                 if let Some(p)=&progress {p.position(index+1,count);p.phase("downloading");}
                 check(stop)?;
-                unchanged(&s, &entry.path, Some(&entry.attrs)).await?;
                 let Some(relative) = mappings.map(&entry.relative) else {
                     if let Some(p)=&progress {if !entry.attrs.is_dir() {p.skip_bytes(entry.attrs.size.ok_or("Remote size unavailable")?);}}
                     skipped += 1;
@@ -488,6 +596,12 @@ pub fn download(
                     crate::local_publish::OwnedStage::create(parent, false, &budget)
                         .map_err(|e| format!("Local staging failed: {}", e.code))?,
                 );
+                // Validate type and planned byte length at open, not stale timestamps.
+                let size = entry.attrs.size.ok_or("Remote size unavailable")?;
+                let current = lookup(&s, &entry.path).await?.ok_or("Remote source unavailable")?;
+                if !current.file_type().is_file() || current.size != Some(size) {
+                    return Err("Remote source type or size changed".into());
+                }
                 let handle = s
                     .raw
                     .open(entry.path.clone(), OpenFlags::READ, FileAttributes::empty())
@@ -495,22 +609,14 @@ pub fn download(
                     .map_err(|_| "Remote source open failed")?
                     .handle;
                 let transfer = async {
-                    let attrs = s
-                        .raw
-                        .fstat(handle.clone())
-                        .await
-                        .map_err(|_| "Remote handle metadata failed")?
-                        .attrs;
-                    if !same(&attrs, &entry.attrs) {
-                        return Err("Remote source changed".into());
-                    }
-                    let size = entry.attrs.size.ok_or("Remote size unavailable")?;
+                    validate_download_handle(&s, &handle, size).await?;
+                    let read_size = u64::from(s.download_read_size(32768)?);
                     let mut offset = 0;
                     while offset < size {
                         check(stop)?;
                         let data = s
                             .raw
-                            .read(handle.clone(), offset, (size - offset).min(32768) as u32)
+                            .read(handle.clone(), offset, (size - offset).min(read_size) as u32)
                             .await
                             .map_err(|_| "Remote read failed")?
                             .data;
@@ -532,7 +638,6 @@ pub fn download(
                         .handle
                         .sync_all()
                         .map_err(|_| "Local staging flush failed")?;
-                    unchanged(&s, &entry.path, Some(&entry.attrs)).await?;
                     Ok::<(), String>(())
                 }
                 .await;
@@ -698,7 +803,7 @@ mod generated {
         eprintln!("{id}: {:?} {}", result.status, result.message);
         result
     }
-    fn download_case(
+    pub(super) fn download_case(
         v: &serde_json::Value,
         profile: &crate::sftp::Profile,
         id: &str,
@@ -714,6 +819,7 @@ mod generated {
             session_id: "generated".into(),
             sources,
             local: local.to_str().unwrap().into(),
+            follow_directory_symlinks: false,
         };
         let result = download(
             &engine,
@@ -1167,6 +1273,7 @@ mod progress_fixture {
                         format!("/metadata-{mode}/second.bin"),
                     ],
                     local: destination.to_string_lossy().into(),
+                    follow_directory_symlinks: false,
                 },
                 &profile,
                 v["passphrase"].as_str().unwrap(),
@@ -1188,7 +1295,7 @@ mod progress_fixture {
             assert_eq!(snapshot.total, None);
             assert_eq!(snapshot.done, 0);
             assert!(outcome.message.contains(if mode == "missing" {
-                "Source size/timestamp unavailable"
+                "Source size unavailable"
             } else {
                 crate::operation_progress::BYTE_TOTAL_LIMIT_ERROR
             }));
@@ -1294,6 +1401,7 @@ mod progress_fixture {
                             format!("/{remote}/empty"),
                         ],
                         local: dest.to_string_lossy().into(),
+                        follow_directory_symlinks: false,
                     },
                     &profile,
                     v["passphrase"].as_str().unwrap(),
@@ -1425,9 +1533,33 @@ mod inventory_regression {
     #[test]
     #[ignore = "generated localhost inventory runner only"]
     fn generated_download_inventory_roundtrips() {
-        let (v, _, _, profile) = super::generated::fixture();
+        let (v, root, _, profile) = super::generated::fixture();
         let stop = AtomicBool::new(false);
         let (connection, _) = crate::sftp::connect(&profile, v["passphrase"].as_str().unwrap(), &stop).unwrap();
+        if v["mode"] == "links" {
+            for follow in [false, true] {
+                let entries = connection.run(&stop, remote_inventory_with_links(
+                    &connection, &["/bench/data".into()], &stop, follow,
+                )).unwrap();
+                let relative = |name: &str| entries.iter().find(|entry| entry.relative == name);
+                assert_eq!(relative("data/file-alias.txt").unwrap().path, "/bench/target/file.txt");
+                assert!(relative("data/broken.txt").is_none());
+                assert_eq!(relative("data/dir-alias/file.txt").is_some(), follow);
+                assert!(entries.iter().all(|entry| !entry.relative.contains("back-link")));
+            }
+            let output = root.join("links-output");
+            std::fs::create_dir(&output).unwrap();
+            let outcome = super::generated::download_case(
+                &v, &profile, "generated-links-payload", vec!["/bench/data".into()], &output,
+                &Exchange::test_policy(Choice::Overwrite),
+            );
+            assert_eq!(outcome.status, UploadStatus::Completed);
+            let alias = output.join("data/file-alias.txt");
+            assert_eq!(std::fs::read(&alias).unwrap(), b"linked payload");
+            assert!(std::fs::symlink_metadata(alias).unwrap().is_file());
+            assert!(!output.join("data/dir-alias").exists());
+            return;
+        }
         let entries = connection.run(&stop, remote_inventory(&connection, &["/bench/data".into(), "/bench/dimensions".into()], &stop));
         if v["mode"] == "symlink" || v["mode"] == "ancestor" { assert!(entries.is_err()); return; }
         let entries = entries.unwrap();

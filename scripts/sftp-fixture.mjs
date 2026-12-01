@@ -15,7 +15,7 @@ const mpint = (b) => {
   return sshString(b[0] & 128 ? Buffer.concat([Buffer.from([0]), b]) : b);
 };
 const sha1 = (b) => crypto.createHash("sha1").update(b).digest();
-export async function createFixture(output, {firstHandle = 1, beforeStat, beforeOpen, beforeWrite, beforeRead, beforeClose, beforeReadDir, beforeRmdir, beforeSetStat, mapReadDir, mapStat, mapRealpath, beforeRename, posixRename = true, copyData = false, rejectCopyData = false, beforeCopyData, maxReadLength = 65536, advertisedOpenHandles, rejectLimits = false, responseDelayMs = 0, holdLargeWrites = true, observeRequest, observeResponse} = {}) {
+export async function createFixture(output, {firstHandle = 1, beforeStat, beforeOpen, beforeWrite, beforeRead, beforeFstat, mapFstat, beforeClose, beforeReadDir, mapReadLink, beforeRmdir, beforeSetStat, mapReadDir, mapStat, mapRealpath, beforeRename, posixRename = true, copyData = false, rejectCopyData = false, beforeCopyData, maxReadLength = 65536, advertisedOpenHandles, advertisedReadLength = 32768, advertisedWriteLength = 32768, advertisedPacketLength = 1048576, rejectLimits = false, responseDelayMs = 0, holdLargeWrites = true, observeRequest, observeResponse} = {}) {
   if (!Number.isInteger(responseDelayMs) || responseDelayMs < 0 || responseDelayMs > 100) throw Error('Invalid generated response delay');
   output = path.resolve(output);
   fs.mkdirSync(output, { recursive: true });
@@ -197,7 +197,7 @@ export async function createFixture(output, {firstHandle = 1, beforeStat, before
         session.on("sftp", (accept) => {
           const stream = accept(),
             handles = new Map();
-          for (const operation of ["STAT", "LSTAT", "REALPATH", "OPENDIR", "READDIR", "OPEN", "READ", "WRITE", "FSTAT", "CLOSE", "MKDIR", "RENAME", "REMOVE", "RMDIR", "EXTENDED", "SETSTAT", "FSETSTAT"])
+          for (const operation of ["STAT", "LSTAT", "REALPATH", "OPENDIR", "READDIR", "READLINK", "OPEN", "READ", "WRITE", "FSTAT", "CLOSE", "MKDIR", "RENAME", "REMOVE", "RMDIR", "EXTENDED", "SETSTAT", "FSETSTAT"])
             stream.on(operation, (id,p) => {
               requestCounts[operation] = (requestCounts[operation] || 0) + 1;
               observeRequest?.(operation,id,connectionNumber,p);
@@ -255,6 +255,12 @@ export async function createFixture(output, {firstHandle = 1, beforeStat, before
             } catch {
               stream.status(id, 2);
             }
+          });
+          stream.on("READLINK", (id, p) => {
+            try {
+              const target = mapReadLink?.(p) ?? fs.readlinkSync(local(p));
+              stream.name(id, [{filename:target,longname:target,attrs:{}}]);
+            } catch { stream.status(id, FAILURE); }
           });
           stream.on("OPENDIR", (id, p) => {
             const respond = () => {
@@ -356,10 +362,12 @@ export async function createFixture(output, {firstHandle = 1, beforeStat, before
               const entry=handles.get(h.toString("hex"));
               if(entry?.pendingWrites?.size)await Promise.all([...entry.pendingWrites]);
               if(stream.destroyed)return;
-              stream.attrs(
-                id,
-                attrs(fs.fstatSync(handles.get(h.toString("hex")).fd)),
-              );
+              const source='/'+path.relative(remote,entry.p).split(path.sep).join('/');
+              const injected=beforeFstat ? await beforeFstat(source) : undefined;
+              if(typeof injected==='number'){stream.status(id,injected);return;}
+              let metadata=attrs(fs.fstatSync(handles.get(h.toString("hex")).fd));
+              if(mapFstat)metadata=mapFstat(source,metadata);
+              stream.attrs(id,metadata);
             } catch {
               stream.status(id, FAILURE);
             }
@@ -418,9 +426,14 @@ export async function createFixture(output, {firstHandle = 1, beforeStat, before
               if(stream.destroyed)return;
               const override = beforeSetStat ? await beforeSetStat(op, filename, a) : undefined;
               if (override !== undefined) { stream.status(id, override); return; }
-              if (!Number.isInteger(a.atime) || !Number.isInteger(a.mtime)) throw Error("paired timestamps required");
-              if (entry) fs.futimesSync(entry.fd, a.atime, a.mtime);
-              else fs.utimesSync(filename, a.atime, a.mtime);
+              if (a.size !== undefined) {
+                if (entry) fs.ftruncateSync(entry.fd, a.size);
+                else fs.truncateSync(filename, a.size);
+              } else {
+                if (!Number.isInteger(a.atime) || !Number.isInteger(a.mtime)) throw Error("paired timestamps required");
+                if (entry) fs.futimesSync(entry.fd, a.atime, a.mtime);
+                else fs.utimesSync(filename, a.atime, a.mtime);
+              }
               status(id);
             } catch (e) { status(id, e); }
           });
@@ -433,13 +446,17 @@ export async function createFixture(output, {firstHandle = 1, beforeStat, before
                 const handle=()=>{const n=data.readUInt32BE(offset);offset+=4;const h=data.subarray(offset,offset+n);offset+=n;return handles.get(h.toString('hex'));};
                 const integer=()=>{const n=Number(data.readBigUInt64BE(offset));offset+=8;if(!Number.isSafeInteger(n))throw Error('Invalid offset');return n;};
                 const input=handle(),from=integer(),length=integer(),output=handle(),to=integer();
-                if(offset!==data.length||!input||!output||!length)throw Error('Invalid copy-data');
-                const buffer=Buffer.alloc(Math.min(length,65536));let copied=0;
-                while(copied<length){const n=fs.readSync(input.fd,buffer,0,Math.min(buffer.length,length-copied),from+copied);if(!n)throw Error('Short source');fs.writeSync(output.fd,buffer,0,n,to+copied);copied+=n;}
+                if(offset!==data.length||!input||!output)throw Error('Invalid copy-data');
+                const buffer=Buffer.alloc(65536);let copied=0;
+                while(!length||copied<length){
+                  const n=fs.readSync(input.fd,buffer,0,length?Math.min(buffer.length,length-copied):buffer.length,from+copied);
+                  if(!n)return stream.status(id,length?EOF:OK);
+                  fs.writeSync(output.fd,buffer,0,n,to+copied);copied+=n;
+                }
                 return stream.status(id,OK);
               }catch{return stream.status(id,FAILURE);}
             }
-            if(request==='limits@openssh.com'&&advertisedOpenHandles!==undefined){if(rejectLimits)return stream.status(id,8);const payload=Buffer.alloc(32);[1048576,32768,32768,advertisedOpenHandles].forEach((n,i)=>payload.writeBigUInt64BE(BigInt(n),i*8));limitReplies.set(id,payload);return stream.status(id,0);}
+            if(request==='limits@openssh.com'&&advertisedOpenHandles!==undefined){if(rejectLimits)return stream.status(id,8);const payload=Buffer.alloc(32);[advertisedPacketLength,advertisedReadLength,advertisedWriteLength,advertisedOpenHandles].forEach((n,i)=>payload.writeBigUInt64BE(BigInt(n),i*8));limitReplies.set(id,payload);return stream.status(id,0);}
             if (request !== "posix-rename@openssh.com")
               return stream.status(id, 8);
             try {

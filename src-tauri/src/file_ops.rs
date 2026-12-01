@@ -91,6 +91,17 @@ pub fn run(
 ) -> Result<Outcome, String> {
     run_with_session(engine, request, stop, None)
 }
+// Copy sources are read-only. A sync job touching the source must not
+// prevent an independent, exclusive copy destination from being created.
+pub(crate) fn remote_mutation_paths(action: Action, source: &str, target: Option<&str>) -> Vec<String> {
+    let mut paths = Vec::with_capacity(2);
+    if action != Action::Copy {
+        paths.push(source.into());
+    }
+    paths.extend(target.map(str::to_owned));
+    paths
+}
+
 pub(crate) fn run_with_session(
     engine: &crate::engine::Engine,
     mut request: Request,
@@ -163,10 +174,7 @@ pub(crate) fn run_with_session(
                 .map_err(|_| "Cannot resolve remote endpoint")?
                 .collect();
             with_connection(lease, &profile, &secret, stop, |connection, identity| {
-            let mut paths = vec![source.clone()];
-            if let Some(target) = &target {
-                paths.push(target.clone());
-            }
+            let paths = remote_mutation_paths(request.action, &source, target.as_deref());
             engine.reserve_operation(&request.id, vec![], paths, identity, endpoints, false)?;
             let progress=engine.operation_progress(&request.id);
             sftp::file_operation_tracked(
@@ -197,8 +205,10 @@ fn remote_batch(engine:&crate::engine::Engine,request:Request,stop:&AtomicBool,l
     let profile=request.profile.ok_or("Remote operation requires a profile")?;
     use std::net::ToSocketAddrs;
     let endpoints=(profile.host.as_str(),profile.port).to_socket_addrs().map_err(|_|"Cannot resolve remote endpoint")?.collect();
+    let mutations = selected.iter().flat_map(|(source, target)|
+        remote_mutation_paths(request.action, source, target.as_deref())).collect();
     with_connection(lease,&profile,&request.passphrase,stop,|connection,identity| {
-    engine.reserve_operation(&request.id,vec![],paths,identity,endpoints,false)?;
+    engine.reserve_operation(&request.id,vec![],mutations,identity,endpoints,false)?;
     let progress=engine.operation_progress(&request.id);if let Some(p)=&progress{p.selection(selected.len());}let mut outcomes=Vec::new();let mut failed=false;let mut completed=0;
     if request.action==Action::Copy {return Ok(sftp::copy_selection(connection,&selected,stop,progress.as_deref()));}
     let mut parents=sftp::OperationParents::default();

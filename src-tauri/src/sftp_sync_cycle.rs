@@ -91,7 +91,7 @@ async fn scan_remote_async(c:&Connection,remote:&str,scope:&Path,rules:&crate::e
   match inspect_directory(&c.raw,&full).await?{DirectoryInspection::Missing(_)=>return Ok(Inventory::default()),DirectoryInspection::Present(_)=>()}
   let mut out=Inventory::default();
   if !scope.as_os_str().is_empty(){let a=c.raw.lstat(full).await.map_err(|_|"Remote scope metadata unavailable")?.attrs;out.insert(scope.to_owned(),Node{kind:Kind::Directory,version:None,permissions:a.permissions})?;}
-  // One shared bounded inventory, not four independent 16MiB inventories.
+  // One shared inventory for every directory listed concurrently.
   // RefCell borrows never cross an await; these futures are polled together by
   // this one run future, while SSH packet routing remains on its own runtime.
   let out=std::cell::RefCell::new(out);
@@ -212,7 +212,7 @@ fn scan_local_inventory(root:&Path,scope:&Path,rules:&crate::exclusion::Rules,re
  }
  Ok(locals)
 }
-fn collect_inventories(c:&Connection,root:&Path,remote:&str,scope:&Path,rules:&crate::exclusion::Rules,recursive:bool,stop:&AtomicBool)->Result<(BTreeMap<PathBuf,bool>,Inventory),String>{
+fn collect_inventories(c:&Connection,root:&Path,remote:&str,scope:&Path,rules:&crate::exclusion::Rules,recursive:bool,stop:&AtomicBool,remote_failed:impl Fn())->Result<(BTreeMap<PathBuf,bool>,Inventory),String>{
  crate::file_ops::check(stop)?;
  // One bounded scoped worker, not one thread per path. Neither result is
  // authority until both succeed and the worker is joined below.
@@ -223,7 +223,7 @@ fn collect_inventories(c:&Connection,root:&Path,remote:&str,scope:&Path,rules:&c
   let worker=threads.spawn(move||{let result=scan_local_inventory(root,scope,rules,recursive,worker_cancel);let _=tx.send(result);});
   let result=c.run(stop,async{
    let local=async{rx.await.map_err(|_|String::from("Local inventory worker failed; deletion refused"))?};
-   let(remote,local)=futures_util::future::try_join(scan_remote_async(c,remote,scope,rules,recursive,stop),local).await?;Ok((local,remote))
+   let remote_scan=async{scan_remote_async(c,remote,scope,rules,recursive,stop).await.map_err(|error|{remote_failed();error})};let(remote,local)=futures_util::future::try_join(remote_scan,local).await?;Ok((local,remote))
   });
   // Connection.run disconnects on any first error/cancel; stop and join local
   // work before returning. No task or inventory can escape this pass.
@@ -238,7 +238,7 @@ pub(crate) fn cycle(c:&mut Connection,root:&Path,remote:&str,scope:&Path,rules:&
 pub(crate) fn cycle_with_validation(c:&mut Connection,root:&Path,remote:&str,scope:&Path,rules:&crate::exclusion::Rules,recursive:bool,delete:bool,stop:&AtomicBool,retry:&RetryHints,validation:&dyn LocalValidation,notify:&dyn Fn(&Path,Event))->Result<Outcome,String>{
  let validate=|p:&Path,d:bool|validation.check(p,d);
  let remote=normalize(remote)?;validate(Path::new(""),true)?;if scope.components().any(|p|!matches!(p,std::path::Component::Normal(_))){return Err("Invalid sync scope".into())}if !scope.as_os_str().is_empty()&&rules.excludes(scope,true)?{return Ok(Outcome::Complete)}
- let(locals,inventory)=collect_inventories(c,root,&remote,scope,rules,recursive,stop)?;validate(Path::new(""),true)?;if locals.keys().any(|p|p.components().any(|c|reserved(&c.as_os_str().to_string_lossy()))){return Err("Local source uses reserved generated-stage name".into())}let local_paths=locals.keys().cloned().collect::<HashSet<_>>();inventory.validate_locals(&local_paths)?;let deletions=if delete{inventory.deletions(&local_paths)}else{Vec::new()};let total=locals.len()+deletions.len();notify(scope,Event::Plan(total));
+ let(locals,inventory)=collect_inventories(c,root,&remote,scope,rules,recursive,stop,||notify(scope,Event::Begin("inventory")))?;validate(Path::new(""),true)?;if locals.keys().any(|p|p.components().any(|c|reserved(&c.as_os_str().to_string_lossy()))){return Err("Local source uses reserved generated-stage name".into())}let local_paths=locals.keys().cloned().collect::<HashSet<_>>();inventory.validate_locals(&local_paths)?;let deletions=if delete{inventory.deletions(&local_paths)}else{Vec::new()};let total=locals.len()+deletions.len();notify(scope,Event::Plan(total));
  // A changing source must not starve stable peers on each rescan. Defer only
  // known retry files; parents and fresh candidates keep their checklist order.
  // This changes scheduling, never the fresh-inventory comparison/authorization.

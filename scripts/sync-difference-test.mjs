@@ -55,6 +55,14 @@ const fixture = await createFixture(output, {
     }
   },
   mapReadDir(p,names) {
+    if (path.basename(p) === 'deep-listing') {
+      return names.flatMap(name => Array.from({length: 20}, (_, i) => ({
+        ...name, filename: name.filename.replace('.tmp', '-virtual-resource-' + i + '.tmp')
+      })));
+    }
+    if (path.basename(p) === 'difference-ambiguous-inventory') {
+      names.push(...names.map(name => ({...name, filename: name.filename.toUpperCase()})));
+    }
     if(path.basename(p)==='difference-mutated'&&names.some(n=>n.filename==='orphan.txt')){fs.writeFileSync(path.join(p,'orphan.txt'),'generated remote mutation after checklist metadata');fs.writeFileSync(path.join(output,'mutated-listing-observed'),'generated');}
     if (path.basename(p)==='difference-unsupported') {
       for (const name of names) if (name.filename === 'link.txt') name.attrs.mode = 0o120777;
@@ -77,7 +85,7 @@ fs.writeFileSync(manifest, JSON.stringify({ root: output, remote: fixture.remote
   port: fixture.port, key: fixture.ppk3, passphrase: fixture.passphrase, fingerprint: fixture.fingerprint }));
 try {
   const filter = process.argv[2] || 'sync_difference_generated_localhost';
-  if (!['sync_difference_generated_localhost', 'directory_deletion_generated_localhost'].includes(filter)) throw Error('Unsupported generated-only test filter');
+  if (!['sync_difference_generated_localhost', 'sync_difference_generated_localhost_deep_inventory', 'directory_deletion_generated_localhost'].includes(filter)) throw Error('Unsupported generated-only test filter');
   const code = await runFixtureTest(filter, {NEARLY_DIRECTORY_FIXTURE: manifest}, output);
   const paths=fixture.requestPaths;
   if (paths.some(entry=>entry.operation==='OPENDIR' && entry.path.startsWith('/difference-shallow/'))) throw Error('Recursive-OFF must not inventory nested remote directories');

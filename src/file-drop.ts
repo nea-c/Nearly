@@ -1,5 +1,6 @@
 import { watchTransferChoices } from './transfer-conflict.js';
 import { formatTransferOutcome } from './transfer-outcome.js';
+import { followDirectoryDownloadLinks } from './download-links.js';
 import { startExternalDownload } from './external-download.js';
 import { invoke, native, type NativeFileDrop } from "./api.js";
 import type { ActionHost } from "./file-actions.js";
@@ -263,7 +264,7 @@ async function run(
     dispatched = true;
     const stopChoices = watchTransferChoices(id);
     let outcome;
-    try { outcome = direction==='download'?await invoke('run_download',{request:{id,sessionId,sources:[...sources],local:remote}}):await invoke("run_upload", {
+    try { outcome = direction==='download'?await invoke('run_download',{request:{id,sessionId,sources:[...sources],local:remote,followDirectorySymlinks:followDirectoryDownloadLinks()}}):await invoke("run_upload", {
       request: { id, sessionId, sources: [...sources], remote, recursive, interactive: true },
     }); } finally { stopChoices(); }
     results.textContent = formatTransferOutcome(outcome);

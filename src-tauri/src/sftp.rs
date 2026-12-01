@@ -313,9 +313,23 @@ pub struct Connection {
     copy_data: AtomicBool,
     pub(crate) upload_cap:usize,
     copy_cap:usize,
+    pub(crate) server_max_read: Option<u64>,
+    pub(crate) server_max_write: Option<u64>,
+    pub(crate) server_max_packet: Option<u64>,
     fingerprints: std::sync::Mutex<upload_fingerprint::Cache>,
 }
 impl Connection {
+    pub(crate) fn download_read_size(&self, ceiling: u32) -> Result<u32, String> {
+        // SFTP v3 DATA: frame length, type, request ID, string length, payload.
+        const DATA_FRAME_OVERHEAD: u64 = 13;
+        let capacity = self.server_max_packet.map_or(u64::MAX, |n| n.saturating_sub(DATA_FRAME_OVERHEAD));
+        let read = self.server_max_read.unwrap_or(32 * 1024).min(u64::from(ceiling)).min(capacity);
+        if read == 0 {
+            return Err("SFTP server packet limit does not allow download data".into());
+        }
+        Ok(read as u32)
+    }
+
     pub(crate) fn run<F, T>(&self, stop: &AtomicBool, future: F) -> Result<T, String>
     where
         F: Future<Output = Result<T, String>>,
@@ -621,13 +635,26 @@ pub fn connect(
             let version = raw.init().await.map_err(|_| "SFTP initialization failed")?;
             // Negotiate before any writes. A failed advertised capability is a
             // serial fallback, never a reason to replay an in-flight upload.
-            let (upload_cap,copy_cap) = if version.extensions.get("limits@openssh.com").is_some_and(|v| v == "1") {
-                match raw.limits().await {
-                    Ok(limits) if limits.max_open_handles > 0 => (limits.max_open_handles.min(8) as usize,(limits.max_open_handles / 2).min(4) as usize),
-                    Ok(_) => (8,4),
-                    Err(_) => (1,1),
-                }
-            } else { (8,4) };
+            let (upload_cap, copy_cap, server_max_read, server_max_write, server_max_packet) =
+                if version.extensions.get("limits@openssh.com").is_some_and(|v| v == "1") {
+                    match raw.limits().await {
+                        Ok(limits) => {
+                            let handles = limits.max_open_handles;
+                            let (upload_cap, copy_cap) = if handles > 0 {
+                                (handles.min(8) as usize, (handles / 2).min(4) as usize)
+                            } else {
+                                (8, 4)
+                            };
+                            (upload_cap, copy_cap,
+                                std::num::NonZeroU64::new(limits.max_read_len).map(|v| v.get()),
+                                std::num::NonZeroU64::new(limits.max_write_len).map(|v| v.get()),
+                                std::num::NonZeroU64::new(limits.max_packet_len).map(|v| v.get()))
+                        }
+                        Err(_) => (1, 1, None, None, None),
+                    }
+                } else {
+                    (8, 4, None, None, None)
+                };
             let posix_rename = version
                 .extensions
                 .get("posix-rename@openssh.com")
@@ -642,6 +669,9 @@ pub fn connect(
                     copy_data: AtomicBool::new(version.extensions.get("copy-data").is_some_and(|v| v == "1")),
                     upload_cap,
                     copy_cap,
+                    server_max_read,
+                    server_max_write,
+                    server_max_packet,
                     fingerprints: Default::default(),
                     diagnostics: None,
                     sync_policy:None,
@@ -817,6 +847,57 @@ pub fn file_operation(
 ) -> Result<crate::file_ops::Outcome, String> {
     file_operation_tracked(s,action,source,destination,stop,None)
 }
+// Known source kinds from LSTAT/READDIR are sufficient. Missing size and
+// timestamps are allowed; neither is the authority for where the data ends.
+fn known_remote_kind(attrs: &FileAttributes) -> bool {
+    attrs.permissions.is_some_and(|mode| mode & 0o170000 != 0)
+}
+
+fn copy_attrs(attrs: FileAttributes) -> Result<FileAttributes, String> {
+    if known_remote_kind(&attrs) && !attrs.file_type().is_dir() && !attrs.file_type().is_file() {
+        return Err("Remote tree contains a symlink or unsupported entry; operation refused".into());
+    }
+    Ok(attrs)
+}
+
+async fn copy_source_attrs(raw: &RawSftpSession, path: &str) -> Result<FileAttributes, String> {
+    match raw.lstat(path).await {
+        Ok(value) => copy_attrs(value.attrs),
+        // A server may refuse metadata but permit reading the file itself.
+        // Resolve ambiguous entries using READLINK/OPENDIR below instead.
+        Err(SftpError::Status(_)) => Ok(FileAttributes::empty()),
+        Err(_) => Err(remote_error("source lookup")),
+    }
+}
+
+async fn refuse_known_link(raw: &RawSftpSession, path: &str) -> Result<(), String> {
+    match raw.readlink(path).await {
+        Ok(_) => Err("Remote path contains a symlink; operation refused".into()),
+        Err(SftpError::Status(_)) => Ok(()), // non-link or unsupported
+        Err(_) => Err(remote_error("symlink lookup")),
+    }
+}
+
+#[cfg(test)]
+mod copy_inventory_tests {
+    use super::*;
+    fn attrs(mode: Option<u32>, size: Option<u64>) -> FileAttributes {
+        FileAttributes {permissions: mode, size, ..FileAttributes::empty()}
+    }
+    #[test]
+    fn ordinary_files_do_not_require_size_type_or_timestamps() {
+        for value in [attrs(Some(0o100644),None),attrs(None,Some(7)),attrs(Some(0o644),None)] {
+            assert!(copy_attrs(value).is_ok());
+        }
+    }
+    #[test]
+    fn explicit_symlinks_and_special_files_are_not_followed() {
+        for mode in [0o120777,0o010644,0o020644,0o060644,0o140644] {
+            assert!(copy_attrs(attrs(Some(mode),Some(7))).is_err());
+        }
+    }
+}
+
 // Existing ancestors are checked once per copy/move selection, not once per
 // packet or selected file. This is a path-based file-manager operation, not a
 // snapshot or confinement guarantee against external namespace changes.
@@ -825,13 +906,20 @@ pub fn file_operation(
 pub(crate) struct OperationParents(std::collections::HashSet<String>);
 impl OperationParents {
     pub(crate) async fn check(&mut self, raw: &RawSftpSession, path: &str) -> Result<(), String> {
+        self.check_parents(raw,path,false).await
+    }
+    async fn check_copy(&mut self, raw: &RawSftpSession, path: &str) -> Result<(), String> {
+        self.check_parents(raw,path,true).await
+    }
+    async fn check_parents(&mut self, raw: &RawSftpSession, path: &str, copying: bool) -> Result<(), String> {
         let mut current = String::new();
         for component in std::iter::once("").chain(path.split('/').filter(|s| !s.is_empty())) {
             if component.is_empty() { current.push('/'); }
             else { if current != "/" { current.push('/'); } current.push_str(component); }
             if self.0.contains(&current) { continue; }
             let a = raw.lstat(current.clone()).await.map_err(|_| remote_error("directory lookup"))?.attrs;
-            if !a.is_dir() || a.is_symlink() { return Err("Remote path contains a symlink or non-directory".into()); }
+            if copying && !known_remote_kind(&a) { refuse_known_link(raw,&current).await?; continue; }
+            else if !a.file_type().is_dir() { return Err("Remote path contains a symlink or non-directory".into()); }
             self.0.insert(current.clone());
         }
         Ok(())
@@ -867,11 +955,11 @@ fn file_operation_prepared(s:&mut Connection,action:crate::file_ops::Action,sour
         leaf_attrs(raw, path).await
     }
     let operation=async {
-        // RENAME changes one directory entry, not its descendants. Validate only
-        // the source root and destination parents; never crawl a moved tree.
+        // RENAME moves the source directory entry itself. It needs neither
+        // source metadata nor descendant access, so let the server decide.
         if action==Action::Move {
             check(stop)?;
-            attrs(&s.raw,source,parents).await?;
+            parents.check(&s.raw,parent(source)).await?;
             let target=destination.ok_or("Move requires destination")?;
             parents.check(&s.raw,parent(target)).await?;
             // SFTP v3 RENAME must reject an existing destination. Do not use
@@ -886,12 +974,35 @@ fn file_operation_prepared(s:&mut Connection,action:crate::file_ops::Action,sour
         while let Some((path,depth,listed))=pending.pop() {
             check(stop)?;
             if depth>64 || tree.len()>=10000 {return Err("Operation tree exceeds 10,000 entries or depth 64".into());}
-            // READDIR already supplies regular-file metadata. Reuse it only for
-            // inventory; fresh leaf/type checks still precede each mutation.
+            // Reuse complete READDIR observations. Copying is not a snapshot;
+            // repeating LSTAT would add latency without closing namespace races.
             if action==Action::Delete {parents.0.clear();}
-            let a=match listed {Some(a)=>a,None=>attrs(&s.raw,&path,parents).await?};
+            let mut a=match listed {
+                Some(a)=>a,
+                None if action==Action::Copy=>{
+                    parents.check_copy(&s.raw,parent(&path)).await?;
+                    copy_source_attrs(&s.raw,&path).await?
+                }
+                None=>attrs(&s.raw,&path,parents).await?,
+            };
+            let mut directory=None;
+            if action==Action::Copy && !known_remote_kind(&a) {
+                refuse_known_link(&s.raw,&path).await?;
+                match s.raw.opendir(path.clone()).await {
+                    Ok(value)=>{
+                        a.permissions=Some(0o040000);
+                        directory=Some(value.handle);
+                    }
+                    // The server will determine actual file readability on OPEN/READ.
+                    Err(SftpError::Status(_))=>{},
+                    Err(_)=>return Err(remote_error("source directory probe")),
+                }
+            }
             if a.is_dir() {
-                let handle=s.raw.opendir(path.clone()).await.map_err(|_|remote_error("opendir"))?.handle;
+                let handle=match directory {
+                    Some(handle)=>handle,
+                    None=>s.raw.opendir(path.clone()).await.map_err(|_|remote_error("opendir"))?.handle,
+                };
                 loop {
                     check(stop)?;
                     match s.raw.readdir(handle.clone()).await {
@@ -900,7 +1011,7 @@ fn file_operation_prepared(s:&mut Connection,action:crate::file_ops::Action,sour
                             if name=="." || name==".." {continue;}
                             if name.is_empty() || name.contains(['/', '\\']) || name.chars().any(|c|c.is_control()) {return Err("Unsafe remote entry name; operation refused before mutation".into());}
                             if pending.len()+tree.len()>=9999 {return Err("Operation tree exceeds 10,000 entries".into());}
-                            let listed=if action==Action::Copy && entry.attrs.file_type().is_file() && entry.attrs.size.is_some() && entry.attrs.mtime.is_some(){Some(entry.attrs)}else{None};
+                            let listed=if action==Action::Copy {Some(copy_attrs(entry.attrs)?)} else {None};
                             pending.push((format!("{path}/{name}"),depth+1,listed));
                         },
                         Err(SftpError::Status(status)) if status.status_code==StatusCode::Eof=>break,
@@ -913,7 +1024,10 @@ fn file_operation_prepared(s:&mut Connection,action:crate::file_ops::Action,sour
         }
         if let Some(p)=progress {
             if action==Action::Delete{p.plan("entries",tree.len() as u64);}
-            else if action==Action::Copy{let total=tree.iter().filter(|(_,a)|!a.is_dir()).try_fold(0u64,|sum,(_,a)|sum.checked_add(a.size?)).ok_or("Remote copy total size unavailable")?;p.plan("bytes",total);}
+            else if action==Action::Copy{
+                let total=tree.iter().filter(|(_,a)|!a.is_dir()).try_fold(0u64,|sum,(_,a)|sum.checked_add(a.size?));
+                if let Some(total)=total {p.plan("bytes",total);} else {p.phase("copying");}
+            }
             else{p.phase("finalizing");}
         }
         check(stop)?;
@@ -938,8 +1052,6 @@ fn file_operation_prepared(s:&mut Connection,action:crate::file_ops::Action,sour
                         let (path,original)=&tree[at];
                         if !files.is_empty() && (original.is_dir() || original.size.is_none_or(|v|v>sftp_copy_selection::SMALL_FILE)) {break;}
                         check(stop)?;
-                        let current=if tree.len()==1 && !original.is_dir(){original.clone()}else{attrs(&s.raw,path,parents).await?};
-                        if current.is_dir()!=original.is_dir() || current.size!=original.size || current.mtime!=original.mtime {return Err("Remote source changed; partial copy retained; source not removed".into());}
                         let suffix=path.strip_prefix(source).ok_or("Remote source escaped tree")?;
                         let output=format!("{target}{suffix}");
                         parents.check(&s.raw,parent(&output)).await?;
@@ -950,9 +1062,9 @@ fn file_operation_prepared(s:&mut Connection,action:crate::file_ops::Action,sour
                             if let Some(p)=progress{p.committed();}
                             at+=1;break;
                         }
-                        let size=original.size.ok_or("Remote file size unavailable; copy refused")?;
+                        let size=original.size;
                         files.push(sftp_copy_selection::CopyFile{source:path.clone(),target:output,size});at+=1;
-                        if size>sftp_copy_selection::SMALL_FILE {break;}
+                        if size.is_none_or(|v|v>sftp_copy_selection::SMALL_FILE) {break;}
                     }
                     if !files.is_empty() {
                         let slots:Vec<_>=files.iter().map(|_|std::cell::RefCell::new(None)).collect();

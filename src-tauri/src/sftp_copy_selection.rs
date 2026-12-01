@@ -9,7 +9,7 @@ pub(super) fn parent(path: &str) -> &str {
     let value = path.rsplit_once('/').map(|v|v.0).unwrap_or("");
     if value.is_empty() { "/" } else { value }
 }
-pub(super) struct CopyFile { pub source: String, pub target: String, pub size: u64 }
+pub(super) struct CopyFile { pub source: String, pub target: String, pub size: Option<u64> }
 
 async fn copy_one(s: &Connection, file: &CopyFile, stop: &AtomicBool, progress: Option<&Progress>) -> Result<(), String> {
     check(stop)?;
@@ -66,21 +66,20 @@ pub(crate) fn selection(s:&mut Connection,selected:&[(String,Option<String>)],st
         while index+group.len()<selected.len() && group.len()<s.copy_cap.max(1) {
             let at=index+group.len();let (source,target)=&selected[at];
             let metadata=lookahead.take().unwrap_or_else(||runtime().block_on(guarded(stop,async {
-                check(stop)?;parents.check(&s.raw,parent(source)).await?;
-                let attrs=s.raw.lstat(source.clone()).await.map_err(|_|remote_error("source lookup"))?.attrs;
-                if attrs.is_symlink() || (!attrs.is_dir() && !attrs.file_type().is_file()) {return Err("Remote tree contains a symlink or unsupported entry; operation refused".into());}
+                check(stop)?;parents.check_copy(&s.raw,parent(source)).await?;
+                let attrs=copy_source_attrs(&s.raw,source).await?;
                 parents.check(&s.raw,parent(target.as_deref().ok_or("Copy requires destination")?)).await?;
                 Ok(attrs)
             })));
             match metadata {
-                Ok(a) if !a.is_dir() && a.size.is_some_and(|size|size<=SMALL_FILE) && s.copy_cap>0 => {
-                    group.push(CopyFile{source:source.clone(),target:target.clone().unwrap(),size:a.size.unwrap()});
+                Ok(a) if a.file_type().is_file() && a.size.is_some_and(|size|size<=SMALL_FILE) && s.copy_cap>0 => {
+                    group.push(CopyFile{source:source.clone(),target:target.clone().unwrap(),size:a.size});
                 }
                 other => {lookahead=Some(other);break;}
             }
         }
         if !group.is_empty() {
-            if let Some(p)=progress {p.group(index+1,selected.len(),group.len());p.plan("bytes",group.iter().map(|f|f.size).sum());}
+            if let Some(p)=progress {p.group(index+1,selected.len(),group.len());p.plan("bytes",group.iter().map(|f|f.size.unwrap()).sum());}
             let results=files(s,&group,stop,progress,true);
             if let Some(p)=progress {p.phase("finalizing");}
             for (file,(attempted,result)) in group.into_iter().zip(results) {

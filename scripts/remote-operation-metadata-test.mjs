@@ -13,7 +13,7 @@ for(const mode of ['copy','move','shared-ancestor-once']){
   fs.writeFileSync(manifest,JSON.stringify({generatedOnly:true,mode:mode==='shared-ancestor-once'?'copy':mode,baseline:false,remote:fixture.remote,port:fixture.port,key:fixture.ppk3,passphrase:fixture.passphrase,fingerprint:fixture.fingerprint}));
   const move=mode==='move';
   assert.equal(await runFixtureTest('remote_operation_tests::'+(move?'remote_move_fixture':'remote_selection_fixture'),{[move?'NEARLY_MOVE_FIXTURE':'NEARLY_OPERATION_FIXTURE']:manifest},out),0);
-  assert.equal(fixture.requestCounts.LSTAT,7,'One shared ancestor walk plus one metadata read per selected root');
+  assert.equal(fixture.requestCounts.LSTAT,move?2:7,'One shared ancestor walk; only copy needs per-source metadata');
   for(const parent of ['/','/bench'])assert.equal(fixture.requestPaths.filter(p=>p.operation==='LSTAT'&&p.path===parent).length,1,'Shared parent '+parent+' validated once per selection');
   assert.equal(fixture.totalConnections,1);
   results.push({mode,requests:fixture.requestCounts});

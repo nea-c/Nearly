@@ -189,3 +189,4 @@ Thumbs.db
 
 !/docs/updater-recovery-redesign.md
 !/scripts/download-inventory-test.mjs
+!/scripts/remote-copy-tree-test.mjs
