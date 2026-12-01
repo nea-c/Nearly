@@ -2675,6 +2675,21 @@ mod tests {
         }
     }
     #[test]
+    fn remote_copy_reads_parent_of_sync_root_but_only_reserves_its_destination() {
+        use crate::file_ops::{remote_mutation_paths, Action};
+        let engine = Engine::default();
+        engine.jobs.lock().unwrap().insert("sync".into(), reserved_job(
+            PathBuf::from("C:/generated/root"), "/source/synchronized",
+        ));
+        engine.prepare_operation("copy").unwrap();
+        let reserve = |paths| engine.reserve_operation(
+            "copy", vec![], paths, "host-key".into(), vec![], false,
+        );
+        assert!(reserve(remote_mutation_paths(Action::Copy, "/source", Some("/independent"))).is_ok());
+        assert!(reserve(remote_mutation_paths(Action::Copy, "/other", Some("/source/synchronized/target"))).is_err());
+        assert!(reserve(remote_mutation_paths(Action::Move, "/source", Some("/independent"))).is_err());
+    }
+    #[test]
     fn file_reservations_protect_sync_roots_aliases_failed_and_stopping_jobs() {
         let engine = Engine::default();
         let root = PathBuf::from("C:\\generated\\root");
@@ -3389,6 +3404,48 @@ mod directory_regression {
         assert!(std::fs::symlink_metadata(remote.join("link")).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read(f.remote.join("other/link-sentinel.txt")).unwrap(),b"generated out-of-selected-root sentinel");
         engine.stop("difference-real-link").unwrap();
+    }
+    #[test]
+    #[ignore = "generated localhost fixture launched by scripts/sync-difference-test.mjs"]
+    fn sync_difference_generated_localhost_deep_inventory() {
+        let f = Fixture::load();
+        let name = "difference-deep-inventory";
+        let (local, remote) = f.roots(name);
+        let deep = "longly_named_directory/another_directory/level_three/level_four/level_five/level_six/level_seven/deep-listing";
+        // The loopback fixture expands 530 blocked markers into 10,600
+        // distinct entries, without writing thousands of temporary files.
+        for n in 0..530 {
+            write(&remote, &format!("{deep}/seed-{n:03}.tmp"));
+        }
+        std::fs::create_dir_all(local.join(deep)).unwrap();
+        write(&local, "upload.txt");
+        write(&remote, "orphan.txt");
+        let engine = f.start(name, &local, SyncOptions {
+            delete_removed: true, exclusion_rules: "*.tmp".into(), ..SyncOptions::default()
+        });
+        wait(|| {
+            let status = engine.status(name).unwrap();
+            status.error_count > 0 || (remote.join("upload.txt").is_file() && !remote.join("orphan.txt").exists())
+        });
+        let status = engine.status(name).unwrap();
+        assert_eq!(status.error_count, 0, "{:?}", status.logs);
+        settled(&engine, name);
+        assert!(remote.join(deep).join("seed-529.tmp").is_file());
+        assert_eq!(std::fs::read(remote.join("upload.txt")).unwrap(), b"generated owned content");
+        engine.stop(name).unwrap();
+
+        let name = "difference-ambiguous-inventory";
+        let (local, remote) = f.roots(name);
+        write(&local, "upload.txt");
+        write(&remote, "orphan.txt");
+        let engine = f.start(name, &local, SyncOptions { delete_removed: true, ..SyncOptions::default() });
+        wait(|| engine.status(name).unwrap().error_count > 0);
+        let failure = serde_json::to_value(engine.status(name).unwrap()).unwrap();
+        assert_eq!(failure["failure"]["operation"], "inventory", "{failure}");
+        assert!(failure["failure"]["reason"].as_str().is_some_and(|reason| reason.contains("case-ambiguous")));
+        assert!(remote.join("orphan.txt").is_file());
+        assert!(!remote.join("upload.txt").exists());
+        engine.stop(name).unwrap();
     }
     #[test]
     #[ignore = "generated localhost fixture launched by scripts/sync-difference-test.mjs"]

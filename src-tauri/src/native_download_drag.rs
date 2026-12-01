@@ -1,4 +1,7 @@
 //! Metadata and streams use a worker connection; the interactive OLE loop runs on Tauri's UI STA.
+#[path = "native_download_long_path.rs"]
+mod long_path;
+const LONG_DESCRIPTOR: &str = "Explorer's virtual-file path limit was exceeded";
 use crate::{
     sftp::Connection,
     transfer_io::RemoteEntry,
@@ -24,8 +27,79 @@ use windows::{
 };
 struct Runtime {
     connection: Connection,
+    parents: crate::sftp::OperationParents,
+    ahead: HashMap<Vec<u8>, ReadAhead>,
     _lease: Option<crate::sessions::Lease>,
 }
+const LEGACY_READ_SIZE: u64 = 32 * 1024;
+const MAX_READ_SIZE: u64 = 64 * 1024;
+const READ_AHEAD_WIDTH: u64 = 4;
+
+struct ReadAhead {
+    offset: u64,
+    data: Vec<u8>,
+}
+impl ReadAhead {
+    fn end(&self) -> u64 {
+        self.offset + self.data.len() as u64
+    }
+    fn at(&self, offset: u64, wanted: u32) -> Option<Vec<u8>> {
+        if offset < self.offset || offset >= self.end() {
+            return None;
+        }
+        let start = (offset - self.offset) as usize;
+        let end = (start + wanted as usize).min(self.data.len());
+        Some(self.data[start..end].to_vec())
+    }
+}
+
+fn read_error(error: russh_sftp::client::error::Error) -> String {
+    use russh_sftp::{client::error::Error, protocol::StatusCode};
+    match error {
+        Error::Status(status) if status.status_code == StatusCode::Eof => {
+            "Remote source ended before its listed size".into()
+        }
+        Error::Status(status) => format!("SFTP stream read rejected ({:?})", status.status_code),
+        Error::Timeout => "SFTP stream read timed out".into(),
+        _ => "SFTP stream transport read failed".into(),
+    }
+}
+
+async fn read_window(
+    s: &Connection, handle: &[u8], offset: u64, length: u64,
+    wanted: u32, chunk: u64, network_bytes: &AtomicU64, stop: &AtomicBool,
+) -> Result<ReadAhead, String> {
+    let end = offset + length;
+    let ranges = (offset..end).step_by(chunk as usize).map(|start| async move {
+        let limit = (start + chunk).min(end);
+        let mut at = start;
+        let mut data = Vec::with_capacity((limit - start) as usize);
+        while at < limit {
+            crate::file_ops::check(stop)?;
+            let requested = (limit - at) as u32;
+            let reply = s.raw.read(handle.to_vec(), at, requested).await.map_err(read_error)?.data;
+            if reply.is_empty() || reply.len() > requested as usize {
+                return Err("Remote stream returned an invalid data length".into());
+            }
+            at += reply.len() as u64;
+            network_bytes.fetch_add(reply.len() as u64, Ordering::Relaxed);
+            data.extend(reply);
+        }
+        Ok::<Vec<u8>, String>(data)
+    });
+    let mut data = Vec::with_capacity(length as usize);
+    // Preserve offset order, including server short replies. A failed speculative
+    // range must not invalidate bytes the consumer actually requested.
+    for range in futures_util::future::join_all(ranges).await {
+        match range {
+            Ok(part) => data.extend(part),
+            Err(_) if data.len() >= (wanted as usize).min(length as usize) => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(ReadAhead { offset, data })
+}
+
 pub(crate) struct RemoteReader {
     runtime: Mutex<Option<Runtime>>,
     entries: Vec<RemoteEntry>,
@@ -47,6 +121,8 @@ impl RemoteReader {
         Arc::new(Self {
             runtime: Mutex::new(Some(Runtime {
                 connection,
+                parents: crate::sftp::OperationParents::default(),
+                ahead: HashMap::new(),
                 _lease: lease,
             })),
             entries,
@@ -137,19 +213,21 @@ impl Reader for RemoteReader {
             .lock()
             .map_err(|_| "Virtual source unavailable")?;
         let runtime = guard
-            .as_ref()
+            .as_mut()
             .ok_or("Virtual source expired or cancelled")?;
-        let s = &runtime.connection;
+        let Runtime { connection: s, parents, ahead, .. } = runtime;
+        let s = &*s;
         let result = s.run(&self.stop, async {
             if handle.is_none() {
                 let parent = entry.path.rsplit_once('/').unwrap().0;
-                crate::sftp::checked_directory(
-                    &s.raw,
-                    if parent.is_empty() { "/" } else { parent },
-                    false,
-                )
-                .await?;
-                crate::transfer_io::unchanged(s, &entry.path, Some(&entry.attrs)).await?;
+                parents.check(&s.raw, if parent.is_empty() { "/" } else { parent }).await?;
+                let listed = s.raw.lstat(entry.path.clone()).await
+                    .map_err(|_| "Remote stream source lookup failed")?.attrs;
+                // The shell descriptor promises a file type and size. A changed
+                // timestamp or optional owner attributes do not invalidate its bytes.
+                if !listed.file_type().is_file() || listed.size != Some(size) {
+                    return Err("Remote stream source type or size changed".into());
+                }
                 let opened = s
                     .raw
                     .open(
@@ -160,41 +238,45 @@ impl Reader for RemoteReader {
                     .await
                     .map_err(|_| "Remote stream open failed")?
                     .handle;
-                let attrs = s
-                    .raw
-                    .fstat(opened.clone())
-                    .await
-                    .map_err(|_| "Remote stream metadata unavailable")?
-                    .attrs;
-                if !crate::transfer_io::attributes_match(&entry.attrs, &attrs) {
+                if let Err(error) = crate::transfer_io::validate_download_handle(s, &opened, size).await {
                     let _ = s.raw.close(opened).await;
-                    return Err("Remote source changed".into());
+                    return Err(error);
                 }
                 *handle = Some(opened);
             }
-            let wanted = (length as u64).min(size.saturating_sub(offset)).min(65536) as u32;
+            let remaining = size.saturating_sub(offset);
+            let wanted = (length as u64).min(remaining).min(MAX_READ_SIZE) as u32;
+            let key = handle.as_ref().unwrap();
             let data = if wanted == 0 {
                 Vec::new()
+            } else if let Some(data) = ahead.get(key).and_then(|window| window.at(offset, wanted)) {
+                data
             } else {
-                s.raw
-                    .read(handle.as_ref().unwrap().clone(), offset, wanted)
-                    .await
-                    .map_err(|_| "Remote stream read failed")?
-                    .data
+                let chunk = u64::from(s.download_read_size(MAX_READ_SIZE as u32)?);
+                let sequential = ahead.get(key).is_some_and(|window| window.end() == offset);
+                // Up to 256 KiB per open stream, including short reads. Seek and
+                // small initial probes do not trigger unnecessary read-ahead.
+                let window = if sequential || wanted as u64 >= LEGACY_READ_SIZE {
+                    READ_AHEAD_WIDTH * chunk
+                } else {
+                    (wanted as u64).min(READ_AHEAD_WIDTH * chunk)
+                }.min(remaining);
+                let burst = read_window(s, key, offset, window, wanted, chunk, &self.bytes, &self.stop).await?;
+                let data = burst.at(offset, wanted).ok_or("SFTP read returned no bytes")?;
+                ahead.insert(key.clone(), burst);
+                data
             };
-            if data.len() > wanted as usize || wanted > 0 && data.is_empty() {
-                return Err("Remote source size changed".into());
-            }
-            self.bytes.fetch_add(data.len() as u64, Ordering::SeqCst);
-            self.record(index, offset, offset + data.len() as u64)?;
             if offset + data.len() as u64 >= size {
-                crate::transfer_io::unchanged(s, &entry.path, Some(&entry.attrs)).await?;
+                // The open handle already matched the descriptor. Finish on
+                // exact bytes and CLOSE rather than rechecking the mutable path.
                 let opened = handle.take().unwrap();
+                ahead.remove(&opened);
                 s.raw
                     .close(opened)
                     .await
                     .map_err(|_| "Remote stream close failed")?;
             }
+            self.record(index, offset, offset + data.len() as u64)?;
             Ok(data)
         });
         if let Err(reason) = &result {
@@ -206,8 +288,9 @@ impl Reader for RemoteReader {
         result
     }
     fn close(&self, handle: Vec<u8>) {
-        if let Ok(guard) = self.runtime.lock() {
-            if let Some(runtime) = guard.as_ref() {
+        if let Ok(mut guard) = self.runtime.lock() {
+            if let Some(runtime) = guard.as_mut() {
+                runtime.ahead.remove(&handle);
                 let _ = runtime.connection.run(&self.stop, async {
                     runtime
                         .connection
@@ -317,6 +400,7 @@ impl Drop for GestureWatch {
 struct CopySource {
     stop: Arc<AtomicBool>,
     authoritative_cancel: Arc<AtomicBool>,
+    explorer_release: Arc<AtomicBool>,
     app: tauri::AppHandle,
     source_label: String,
     internal: Arc<Mutex<Option<DropPosition>>>,
@@ -326,7 +410,7 @@ impl IDropSource_Impl for CopySource_Impl {
         if escape.as_bool() { self.authoritative_cancel.store(true, Ordering::SeqCst); }
         if !escape.as_bool() && !self.stop.load(Ordering::SeqCst) && keys.0 & 1 == 0 {
             use tauri::Manager;
-            use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT};
+            use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GetCursorPos, WindowFromPoint, GA_ROOT};
             let mut point = POINT::default();
             if unsafe { GetCursorPos(&mut point) }.is_err() { return DRAGDROP_S_CANCEL; }
             let root = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
@@ -343,6 +427,12 @@ impl IDropSource_Impl for CopySource_Impl {
                     }
                 }
                 return DRAGDROP_S_CANCEL;
+            }
+            let mut name = [0u16; 64];
+            let length = unsafe { GetClassNameW(root, &mut name) }.max(0) as usize;
+            let class = String::from_utf16_lossy(&name[..length]);
+            if matches!(class.as_str(), "CabinetWClass" | "ExploreWClass" | "Progman" | "WorkerW") {
+                self.explorer_release.store(true, Ordering::SeqCst);
             }
         }
         continue_drag(
@@ -361,6 +451,8 @@ pub struct Request {
     pub id: String,
     pub session_id: String,
     pub sources: Vec<String>,
+    #[serde(default)]
+    pub follow_directory_symlinks: bool,
 }
 #[derive(Clone, serde::Serialize)]
 pub struct DropPosition { pub x: i32, pub y: i32 }
@@ -369,6 +461,8 @@ pub struct DropPosition { pub x: i32, pub y: i32 }
 pub struct DragOutcome {
     #[serde(flatten)] pub outcome: UploadOutcome,
     pub internal_position: Option<DropPosition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_folder: Option<String>,
 }
 static OUTBOUND_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub fn outbound_active() -> bool { OUTBOUND_ACTIVE.load(Ordering::SeqCst) }
@@ -391,6 +485,12 @@ impl OutboundGuard {
     }
 }
 impl Drop for OutboundGuard { fn drop(&mut self) { OUTBOUND_ACTIVE.store(false, Ordering::SeqCst); } }
+struct PreparedDrag {
+    reader: Arc<RemoteReader>,
+    sources: Vec<String>,
+    identity: String,
+    endpoints: Vec<std::net::SocketAddr>,
+}
 pub fn run(
     app: tauri::AppHandle,
     source_label: String,
@@ -426,23 +526,28 @@ fn run_sta(
     }
     let _ole = Ole;
     if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0 {
-        return Ok(DragOutcome { internal_position: None, outcome: unaccepted_drag_outcome(DRAGDROP_S_CANCEL, true, Ok((0, 0))) });
+        return Ok(DragOutcome { internal_position: None, destination_folder: None, outcome: unaccepted_drag_outcome(DRAGDROP_S_CANCEL, true, Ok((0, 0))) });
     }
     let progress=engine.operation_progress(&request.id);
+    let fallback_engine = engine.clone();
+    let fallback_operation = request.id.clone();
     let deferred = DeferredFiles::new(stop.clone());
     let metadata = deferred.clone();
     let metadata_stop = stop.clone();
+    let long_descriptor = Arc::new(AtomicBool::new(false));
+    let metadata_long_descriptor = long_descriptor.clone();
     let metadata_worker = std::thread::Builder::new().name("nearly-drag-metadata".into()).spawn(move || {
-        let result = (|| -> Result<Arc<RemoteReader>, String> {
+        let result = (|| -> Result<PreparedDrag, String> {
             let profile = lease.profile();
-            let endpoints = (profile.host.as_str(), profile.port).to_socket_addrs()
+            let endpoints: Vec<_> = (profile.host.as_str(), profile.port).to_socket_addrs()
                 .map_err(|_| "Cannot resolve drag endpoint")?.collect();
             let (connection, identity) = crate::sftp::connect(profile, lease.secret(), &metadata_stop)?;
-            engine.reserve_upload_operation(&request.id, vec![], request.sources.clone(), identity, endpoints)?;
+            engine.reserve_upload_operation(&request.id, vec![], request.sources.clone(), identity.clone(), endpoints.clone())?;
             if let Some(p)=&progress {p.phase("scanning");}
             let entries = connection.run(&metadata_stop,
-                crate::transfer_io::remote_inventory(&connection, &request.sources, &metadata_stop))?;
+                crate::transfer_io::remote_inventory_with_links(&connection, &request.sources, &metadata_stop, request.follow_directory_symlinks))?;
             let total=crate::operation_progress::checked_byte_total(entries.iter().filter(|e|!e.attrs.is_dir()).map(|e|e.attrs.size))?;
+            let needs_fallback = long_path::has_overlong_descriptor(&entries);
             let descriptors = entries.iter().map(|entry| VirtualEntry {
                 relative: entry.relative.clone(), directory: entry.attrs.is_dir(),
                 size: if entry.attrs.is_dir() { 0 } else { entry.attrs.size.unwrap_or(0) },
@@ -450,9 +555,14 @@ fn run_sta(
             }).collect();
             if let Some(p)=&progress {p.plan("bytes",total);p.position(1,entries.len());p.phase("waiting");}
             let reader = RemoteReader::new(connection, entries, metadata_stop.clone(), Some(lease),progress);
-            let files = VirtualFiles::new(descriptors, reader.clone(), metadata_stop.clone())?;
-            metadata.publish(Ok(files));
-            Ok(reader)
+            if needs_fallback {
+                metadata_long_descriptor.store(true, Ordering::SeqCst);
+                metadata.publish_unavailable_format(LONG_DESCRIPTOR.into());
+            } else {
+                let files = VirtualFiles::new(descriptors, reader.clone(), metadata_stop.clone())?;
+                metadata.publish(Ok(files));
+            }
+            Ok(PreparedDrag { reader, sources: request.sources, identity, endpoints })
         })();
         result.map_err(|error| {
             let failure = MetadataError::worker(error.clone(), metadata_stop.load(Ordering::SeqCst));
@@ -472,6 +582,8 @@ fn run_sta(
     let ui_stop = stop.clone();
     let authoritative_cancel = Arc::new(AtomicBool::new(false));
     let ui_cancel = authoritative_cancel.clone();
+    let explorer_release = Arc::new(AtomicBool::new(false));
+    let ui_explorer_release = explorer_release.clone();
     let scheduled = app.run_on_main_thread(move || {
         let result = (|| -> Result<(HRESULT, DROPEFFECT), String> {
             unsafe {
@@ -487,7 +599,7 @@ fn run_sta(
             let object = ui_files
                 .object()
                 .map_err(|_| "Unable to create Windows virtual file source")?;
-            let source: IDropSource = CopySource { stop: ui_stop, authoritative_cancel: ui_cancel, app: ui_app, source_label, internal: ui_internal }.into();
+            let source: IDropSource = CopySource { stop: ui_stop, authoritative_cancel: ui_cancel, explorer_release: ui_explorer_release, app: ui_app, source_label, internal: ui_internal }.into();
             let mut effect = DROPEFFECT_NONE;
             let status = unsafe { DoDragDrop(&object, &source, DROPEFFECT_COPY, &mut effect) };
             Ok((status, effect))
@@ -506,6 +618,40 @@ fn run_sta(
             return Err(error);
         }
     };
+    let external_release = explorer_release.load(Ordering::SeqCst)
+        && !authoritative_cancel.load(Ordering::SeqCst)
+        && !stop.load(Ordering::SeqCst);
+    if external_release {
+        // A quick release can precede inventory. Use the existing deadline
+        // before choosing a fallback, without waiting on Escape or other apps.
+        let _ = deferred.get();
+    }
+    if external_release && !stop.load(Ordering::SeqCst) && long_descriptor.load(Ordering::SeqCst) {
+        let PreparedDrag { reader, sources, identity, endpoints } =
+            metadata_worker.join().map_err(|_| "Drag metadata worker failed")?.map_err(|error| error.message)?;
+        let dialog = rfd::FileDialog::new().set_title("Long-path download: choose a destination folder");
+        let Some(folder) = dialog.pick_folder() else {
+            reader.finish();
+            return Ok(DragOutcome { internal_position: None, destination_folder: None,
+                outcome: unaccepted_drag_outcome(DRAGDROP_S_CANCEL, true, Ok((0, 0))) });
+        };
+        crate::file_ops::check(&stop)?;
+        let destination = crate::file_ops::local_path(folder.to_str().ok_or("Unsupported destination path")?, true)?;
+        fallback_engine.reserve_upload_operation(&fallback_operation, vec![destination], sources, identity, endpoints)?;
+        long_path::download(&reader.entries, reader.as_ref(), &folder, &stop)?;
+        let bytes = reader.completed_bytes();
+        let transferred_bytes = reader.bytes.load(Ordering::SeqCst);
+        let completed = reader.entries.len();
+        reader.finish();
+        return Ok(DragOutcome {
+            internal_position: None,
+            destination_folder: Some(folder.to_string_lossy().into_owned()),
+            outcome: UploadOutcome {
+                status: UploadStatus::Completed, completed, bytes, skipped: 0, transferred_bytes,
+                message: "Long-path download saved to the selected folder.".into(),
+            },
+        });
+    }
     if status.is_err() || status == DRAGDROP_S_CANCEL || effect != DROPEFFECT_COPY {
         // Snapshot cancellation before cleanup. A provider deadline is a failure,
         // and cleanup can make an otherwise healthy pending worker report cancel.
@@ -517,12 +663,14 @@ fn run_sta(
         let internal_position = internal.lock().ok().and_then(|p| p.clone());
         let metadata = if deferred.timed_out() {
             Err(MetadataError { message: "Drag metadata timed out".into(), cancelled: false })
-        } else { metadata.map(|reader| (reader.completed(), reader.bytes.load(Ordering::SeqCst))) };
-        return Ok(DragOutcome { internal_position, outcome: unaccepted_drag_outcome(status, cancelled, metadata) });
+        } else if long_descriptor.load(Ordering::SeqCst) && !cancelled {
+            Err(MetadataError { message: format!("{LONG_DESCRIPTOR}; use Download to a local folder"), cancelled: false })
+        } else { metadata.map(|p| (p.reader.completed(), p.reader.bytes.load(Ordering::SeqCst))) };
+        return Ok(DragOutcome { internal_position, destination_folder: None, outcome: unaccepted_drag_outcome(status, cancelled, metadata) });
     }
     let reader = match metadata_worker.join().map_err(|_| "Drag metadata worker failed")? {
-        Ok(reader) => reader,
-        Err(error) => return Ok(DragOutcome { internal_position: None, outcome: unaccepted_drag_outcome(status,
+        Ok(prepared) => prepared.reader,
+        Err(error) => return Ok(DragOutcome { internal_position: None, destination_folder: None, outcome: unaccepted_drag_outcome(status,
             authoritative_cancel.load(Ordering::SeqCst) || (stop.load(Ordering::SeqCst) && !deferred.timed_out()), Err(error)) }),
     };
     let files = deferred.get().map_err(|_| "Drag metadata unavailable")?;
@@ -534,7 +682,7 @@ fn run_sta(
     }
     files.finish();
     let message = extraction_message(&final_status, reader.error().as_deref());
-    Ok(DragOutcome { internal_position: None, outcome: UploadOutcome {
+    Ok(DragOutcome { internal_position: None, destination_folder: None, outcome: UploadOutcome {
         status: final_status, completed: reader.completed(), bytes: reader.completed_bytes(),
         skipped: 0, transferred_bytes: reader.bytes.load(Ordering::SeqCst), message: message.into(),
     }})
@@ -741,9 +889,15 @@ mod tests {
                 .join("test-results")
         ));
         let remote = root.join("remote");
-        let bytes = b"virtual actual remote bytes";
+        let bytes = match v["streamBytes"].as_u64() {
+            Some(length) => {
+                assert!((128 * 1024..=1024 * 1024).contains(&length));
+                (0..length).map(|at| ((at ^ (at >> 8) ^ (at >> 16)) % 251) as u8).collect()
+            }
+            None => b"virtual actual remote bytes".to_vec(),
+        };
         fs::create_dir_all(remote.join("virtual-source/empty")).unwrap();
-        fs::write(remote.join("virtual-source/one.txt"), bytes).unwrap();
+        fs::write(remote.join("virtual-source/one.txt"), &bytes).unwrap();
         let profile = crate::sftp::Profile {
             id: "virtual-fixture".into(),
             name: "Generated localhost".into(),
@@ -800,15 +954,15 @@ mod tests {
         let stream = unsafe { (&*medium.u.pstm).as_ref().unwrap().clone() };
         unsafe { ReleaseStgMedium(&mut medium) };
         assert_eq!(reader.bytes.load(Ordering::SeqCst), 0);
-        let mut data = vec![0u8; 1024];
+        let mut data = vec![0u8; 65536];
         let mut n = 0;
-        unsafe {
-            stream
-                .Read(data.as_mut_ptr().cast(), 1024, Some(&mut n))
-                .ok()
-                .unwrap()
-        };
-        assert_eq!(&data[..n as usize], bytes);
+        let mut offset = 0;
+        while offset < bytes.len() {
+            unsafe { stream.Read(data.as_mut_ptr().cast(), 65536, Some(&mut n)).ok().unwrap(); }
+            assert!(n > 0);
+            assert_eq!(&data[..n as usize], &bytes[offset..offset + n as usize]);
+            offset += n as usize;
+        }
         assert_eq!(reader.bytes.load(Ordering::SeqCst), bytes.len() as u64);
         assert_eq!(progress.snapshot().done,bytes.len() as u64);
         assert_eq!(progress.snapshot().phase,"finalizing");

@@ -78,7 +78,8 @@ fn remote_move_fixture() {
         for j in 0..64 { std::fs::write(source.join(format!("nested/file{j}")), [i as u8, j as u8]).unwrap(); }
     }
     if mode == "collision" { std::fs::write(remote.join("bench/target1"), b"sentinel").unwrap(); }
-    let items: Vec<_> = (0..5).map(|i|serde_json::json!({"source":format!("/bench/source{i}"),"destination":format!("/bench/target{i}")})).collect();
+    let target_parent = |i| if i == 1 && matches!(mode,"cancel"|"symlink-parent") { "other" } else { "bench" };
+    let items: Vec<_> = (0..5).map(|i|serde_json::json!({"source":format!("/bench/source{i}"),"destination":format!("/{}/target{i}",target_parent(i))})).collect();
     let started = std::time::Instant::now();
     let result = if baseline {
         for (i,item) in items.iter().enumerate() {
@@ -107,7 +108,7 @@ fn remote_move_fixture() {
         Some(out)
     };
     let elapsed = started.elapsed().as_millis();
-    let failed = mode != "move";
+    let failed = !matches!(mode,"move"|"leaf-metadata-denied");
     if let Some(out) = result {
         assert_eq!(out.completed, if failed {1} else {5});
         assert_eq!(out.items.len(), 5);
@@ -119,7 +120,7 @@ fn remote_move_fixture() {
     for i in 0..5 {
         let moved = !failed || i == 0;
         let source = remote.join(format!("bench/source{i}"));
-        let target = remote.join(format!("bench/target{i}"));
+        let target = remote.join(format!("{}/target{i}",target_parent(i)));
         assert_eq!(source.exists(), !moved);
         if matches!(mode,"collision"|"target-race") && i == 1 { assert_eq!(std::fs::read(&target).unwrap(), b"sentinel"); }
         else { assert_eq!(target.exists(), moved); }
@@ -162,4 +163,50 @@ fn remote_metadata_validation_fixture() {
         }
     }
     for i in 0..2 {assert_eq!(std::fs::read(remote.join(format!("bench/source{i}"))).unwrap(),b"generated data");}
+}
+
+#[test]
+#[ignore = "generated localhost copy-tree metadata and negotiated-limit fixture"]
+fn remote_copy_tree_metadata_fixture() {
+    let manifest = PathBuf::from(std::env::var("NEARLY_COPY_TREE_FIXTURE").unwrap());
+    let root = manifest.parent().unwrap().canonicalize().unwrap();
+    let allowed = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("test-results").canonicalize().unwrap();
+    assert!(root.starts_with(&allowed));
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(v["generatedOnly"], true);
+    let remote = PathBuf::from(v["remote"].as_str().unwrap()).canonicalize().unwrap();
+    assert!(remote.starts_with(&root));
+    let mode = v["mode"].as_str().unwrap();
+    let bytes = if mode.starts_with("limit-") { 131077 } else { 97 };
+    let profile = sftp::Profile { id:"copy-tree".into(),name:"loopback".into(),host:"127.0.0.1".into(),port:v["port"].as_u64().unwrap() as u16,user:"fixture".into(),auth:"key".into(),mode:"sftp".into(),key_file:v["key"].as_str().unwrap().into(),host_key:v["fingerprint"].as_str().unwrap().into() };
+    assert!(PathBuf::from(&profile.key_file).canonicalize().unwrap().starts_with(&root));
+    std::fs::create_dir_all(remote.join("bench/source/nested/empty")).unwrap();
+    for i in 0..12 { std::fs::write(remote.join(format!("bench/source/nested/file{i}")), vec![65+i as u8;bytes]).unwrap(); }
+    let stop = AtomicBool::new(false);
+    let(mut connection,_) = sftp::connect(&profile,v["passphrase"].as_str().unwrap(),&stop).unwrap();
+    let progress = operation_progress::Progress::default();
+    let result = sftp::file_operation_tracked(&mut connection,file_ops::Action::Copy,"/bench/source",Some("/bench/copy"),&stop,Some(&progress));
+    if ["symlink","unknown-type-link","special","listing-fails","target-parent-type-missing"].contains(&mode) {
+        assert!(result.is_err(), "unsupported/listing failure must not mutate {mode}");
+        assert!(!remote.join("bench/copy").exists());
+    } else if mode == "target-race" {
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(remote.join("bench/copy/nested/file0")).unwrap(),b"race sentinel");
+    } else {
+        assert_eq!(result.as_ref().unwrap().completed,15);
+        assert!(remote.join("bench/copy/nested/empty").is_dir());
+        assert_eq!(progress.snapshot().done,12*bytes as u64 + if mode=="opened-size-change" {1} else {0} - if mode=="opened-size-shrink" {64} else {0});
+        assert_eq!(progress.snapshot().entries,15);
+    }
+    for i in 0..12 {
+        let mut expected=vec![65+i as u8;bytes];
+        if i==0 {
+            if ["opened-size-change","server-growth"].contains(&mode) { expected.push(90); }
+            if ["opened-size-shrink","server-shrink"].contains(&mode) { expected.truncate(33); }
+        }
+        if result.is_ok() {
+            assert_eq!(std::fs::read(remote.join(format!("bench/copy/nested/file{i}"))).unwrap(),expected);
+        }
+        assert_eq!(std::fs::read(remote.join(format!("bench/source/nested/file{i}"))).unwrap(),expected);
+    }
 }

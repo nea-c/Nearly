@@ -5,19 +5,25 @@ import assert from 'node:assert/strict';
 import {createFixture} from './sftp-fixture.mjs';
 import {fixtureDirectory, runFixtureTest} from './native-test-process.mjs';
 
+const strictRead = process.env.NEARLY_TEST_STRICT_READ === '1';
 const out = fixtureDirectory('transfer-progress');
 const fixture = await createFixture(out, {
+  ...(strictRead ? { advertisedOpenHandles: 16, advertisedReadLength: 16384 } : {}),
   mapStat(p, attrs) {
     if (p.startsWith('/metadata-missing/')) {const {size, ...missing}=attrs; return missing;}
     if (p.startsWith('/metadata-overflow/')) return {...attrs, size:2**63};
     if (p.startsWith('/metadata-imprecise/')) return {...attrs, size:p.endsWith('/first.bin')?Number.MAX_SAFE_INTEGER:1};
     return attrs;
   },
+  beforeFstat(p) {
+    if (strictRead && /^\/(?:upload|download-failed|download-cancel)\/(?:first|second)\.bin$/.test(p)) return 3;
+  },
   async beforeWrite(p, offset) {
     await new Promise(resolve => setTimeout(resolve, 35));
     if (p.startsWith('/failed/') && offset >= 32768) return 4;
   },
-  async beforeRead(p, offset) {
+  async beforeRead(p, offset, length) {
+    if (strictRead && length > 16384) return 4;
     await new Promise(resolve => setTimeout(resolve, 35));
     if (p.startsWith('/download-failed/') && offset >= 32768) return 4;
   },

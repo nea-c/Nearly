@@ -42,6 +42,7 @@ import {
   getLanguage,
 } from "./i18n.js";
 import { connectionError } from "./connection-errors.js";
+import { followDirectoryDownloadLinks, setFollowDirectoryDownloadLinks } from "./download-links.js";
 import { applyExplorerDensity } from "./explorer-density.js";
 import {
   bookmarkBar,
@@ -3252,6 +3253,9 @@ function renderSettings() {
       /><span>コンパクト表示</span></label
     >
     <p class="compact-explorer-help">一覧とツリーの行間を狭くします</p>
+    <label class="compact-explorer-option"><input id="follow-directory-download-links" type="checkbox"
+      ${followDirectoryDownloadLinks() ? "checked" : ""} />
+      <span>${getLanguage() === "ja" ? "ダウンロード時にフォルダーへのリンクをたどる" : "Follow directory links when downloading"}</span></label>
   </section>`;
   $("#settings-close")!.onclick = dismissSettings;
   if (!releaseSettingsBarrier) {
@@ -3274,6 +3278,9 @@ function renderSettings() {
       store.theme = value as ThemePreference;
       applyTheme();
     }, false);
+  });
+  $("#follow-directory-download-links")!.addEventListener("change", (event) => {
+    setFollowDirectoryDownloadLinks((event.target as HTMLInputElement).checked);
   });
   $("#compact-explorer")!.addEventListener("change", (event) => {
     const checked = (event.target as HTMLInputElement).checked;

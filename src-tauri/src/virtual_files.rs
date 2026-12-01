@@ -169,10 +169,11 @@ pub struct DeferredFiles {
     stop: Arc<AtomicBool>,
     asynchronous: AtomicBool,
     timed_out: AtomicBool,
+    format_unavailable: AtomicBool,
 }
 impl DeferredFiles {
     pub fn new(stop: Arc<AtomicBool>) -> Arc<Self> {
-        Arc::new(Self { value: Mutex::new(None), ready: Condvar::new(), stop, asynchronous: AtomicBool::new(true), timed_out: AtomicBool::new(false) })
+        Arc::new(Self { value: Mutex::new(None), ready: Condvar::new(), stop, asynchronous: AtomicBool::new(true), timed_out: AtomicBool::new(false), format_unavailable: AtomicBool::new(false) })
     }
     pub fn publish(&self, result: Result<Arc<VirtualFiles>, String>) {
         if let Ok(mut value) = self.value.lock() {
@@ -182,6 +183,10 @@ impl DeferredFiles {
             *value = Some(result);
             self.ready.notify_all();
         }
+    }
+    pub(crate) fn publish_unavailable_format(&self, reason: String) {
+        self.format_unavailable.store(true, Ordering::SeqCst);
+        self.publish(Err(reason));
     }
     pub fn peek(&self) -> Option<Arc<VirtualFiles>> {
         self.value.lock().ok()?.as_ref()?.as_ref().ok().cloned()
@@ -193,7 +198,10 @@ impl DeferredFiles {
             let value = self.value.lock().map_err(|_| failed(E_FAIL))?;
             if self.stop.load(Ordering::SeqCst) { return Err(failed(STG_E_REVERTED)); }
             if let Some(result) = value.as_ref() {
-                return result.clone().map_err(|reason| Error::new(STG_E_READFAULT, reason));
+                return result.clone().map_err(|reason| {
+                    let code = if self.format_unavailable.load(Ordering::SeqCst) { DV_E_FORMATETC } else { STG_E_READFAULT };
+                    Error::new(code, reason)
+                });
             }
             if std::time::Instant::now() >= deadline {
                 self.timed_out.store(true, Ordering::SeqCst);
@@ -309,6 +317,11 @@ impl VirtualData_Impl {
         }
         let f = unsafe { format.read() };
         if !f.ptd.is_null() || f.dwAspect != DVASPECT_CONTENT.0 {
+            return Err(failed(DV_E_FORMATETC));
+        }
+        if (f.cfFormat == self.formats.descriptors || f.cfFormat == self.formats.contents)
+            && self.source.format_unavailable.load(Ordering::SeqCst)
+        {
             return Err(failed(DV_E_FORMATETC));
         }
         if f.cfFormat == self.formats.contents {
@@ -667,6 +680,18 @@ mod tests {
         let mut medium = unsafe { object.GetData(&descriptors).unwrap() };
         unsafe { ReleaseStgMedium(&mut medium) };
         assert_eq!(fake.reads.load(Ordering::SeqCst), 0);
+    }
+    #[test]
+    fn descriptor_overflow_reports_an_unavailable_format_not_a_disk_error() {
+        let _com = Com::new();
+        let pending = DeferredFiles::new(Arc::new(AtomicBool::new(false)));
+        let object = pending.object().unwrap();
+        let descriptors = format(CFSTR_FILEDESCRIPTORW, -1, TYMED_HGLOBAL);
+        assert!(unsafe { object.QueryGetData(&descriptors) }.is_ok());
+        pending.publish_unavailable_format("generated descriptor overflow".into());
+        assert_eq!(unsafe { object.QueryGetData(&descriptors) }, DV_E_FORMATETC);
+        assert_eq!(unsafe { object.GetData(&descriptors) }.err().unwrap().code(), DV_E_FORMATETC);
+        assert_eq!(pending.get().err().unwrap().code(), DV_E_FORMATETC);
     }
     #[test]
     fn deferred_metadata_wait_dispatches_ui_messages_without_holding_value_lock() {
