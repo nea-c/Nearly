@@ -128,7 +128,8 @@ test("missing defaults do not write settings; language is first in DOM and visua
     await page
       .locator("#settings-popup select,#settings-popup input")
       .evaluateAll((nodes) => nodes.map((n) => n.id)),
-  ).toEqual(["language-select", "theme-select", "compact-explorer"]);
+  ).toEqual(["language-select", "theme-select", "compact-explorer", "follow-directory-download-links"]);
+  await expect(page.locator("#follow-directory-download-links")).not.toBeChecked();
   const boxes = await Promise.all(
     [".language-picker", ".theme-picker", ".compact-explorer-option"].map((s) =>
       page.locator(s).boundingBox(),
