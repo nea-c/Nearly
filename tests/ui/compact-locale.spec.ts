@@ -131,12 +131,13 @@ test("missing defaults do not write settings; language is first in DOM and visua
   ).toEqual(["language-select", "theme-select", "compact-explorer", "follow-directory-download-links"]);
   await expect(page.locator("#follow-directory-download-links")).not.toBeChecked();
   const boxes = await Promise.all(
-    [".language-picker", ".theme-picker", ".compact-explorer-option"].map((s) =>
+    [".language-picker", ".theme-picker", "label:has(#compact-explorer)", "label:has(#follow-directory-download-links)"].map((s) =>
       page.locator(s).boundingBox(),
     ),
   );
   expect(boxes[0]!.y).toBeLessThan(boxes[1]!.y);
   expect(boxes[1]!.y).toBeLessThan(boxes[2]!.y);
+  expect(boxes[2]!.y).toBeLessThan(boxes[3]!.y);
   expect(await saves(page)).toEqual([]);
 });
 
