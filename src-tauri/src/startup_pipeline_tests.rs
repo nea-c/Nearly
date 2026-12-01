@@ -154,9 +154,9 @@ fn startup_pipeline_unsafe_remote_ancestor_and_names(){
  let e=f.start(n,&l);wait(||e.status(n).unwrap().stop_complete);assert!(e.status(n).unwrap().error_count>0);assert_eq!(std::fs::read(r.join("link/file.txt")).unwrap(),b"old");assert!(r.join("keep.txt").exists());e.stop(n).unwrap();stopped_marker(&f,n);
 }
 #[test]#[ignore="generated localhost pipeline fixture"]
-fn startup_pipeline_shared_entry_budget_discards_snapshot(){
- let f=Fixture::load();let n="pipeline-budget";let(l,r)=f.tree(n);for i in 0..4{write(&r,&format!("d{i}/seed.txt"),b"generated");}write(&r,"orphan.txt",b"retain");
- let e=f.start(n,&l);wait(||e.status(n).unwrap().stop_complete);assert!(e.status(n).unwrap().error_count>0);assert!(r.join("orphan.txt").exists());e.stop(n).unwrap();stopped_marker(&f,n);
+fn startup_pipeline_late_listing_error_discards_snapshot(){
+ let f=Fixture::load();let n="pipeline-late-inventory-fail";let(l,r)=f.tree(n);for i in 0..4{write(&r,&format!("d{i}/seed.txt"),b"generated");}write(&r,"orphan.txt",b"retain");write(&l,"upload.txt",b"must not upload after incomplete inventory");
+ let e=f.start(n,&l);wait(||e.status(n).unwrap().stop_complete);assert!(e.status(n).unwrap().error_count>0);assert!(e.status(n).unwrap().failure.unwrap().reason.contains("Remote listing incomplete"));assert!(r.join("orphan.txt").exists());assert!(!r.join("upload.txt").exists());e.stop(n).unwrap();stopped_marker(&f,n);
 }
 #[test]#[ignore="generated localhost pipeline fixture"]
 fn startup_pipeline_directory_mutation_failure_requires_manual_restart(){
